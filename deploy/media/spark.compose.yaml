@@ -1,0 +1,24 @@
+name: spark-media
+services:
+  runtime:
+    image: spark-media:comfy-0.44.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: spark-media
+    restart: unless-stopped
+    network_mode: host
+    ipc: host
+    gpus: all
+    mem_limit: 112g
+    memswap_limit: 112g
+    env_file: ${MEDIA_ENV_FILE:-./runtime.env}
+    volumes:
+      - ${MEDIA_ROOT:-/home/thibautrey/spark-media}/models:/models:ro
+      - ${MEDIA_ROOT:-/home/thibautrey/spark-media}/state:/state
+      - ${MEDIA_ROOT:-/home/thibautrey/spark-media}/outputs:/outputs
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: '3'

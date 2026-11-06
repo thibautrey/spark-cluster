@@ -1,0 +1,21 @@
+name: comfyui-multivibe
+services:
+  comfyui:
+    image: comfyui-multivibe:0.44.0
+    build:
+      context: .
+      dockerfile: ui.Dockerfile
+    container_name: comfyui-multivibe
+    restart: unless-stopped
+    ports:
+      - '18188:8188'
+    env_file: ${COMFY_ENV_FILE:-./ui.env}
+    volumes:
+      - ${COMFY_DATA_ROOT:-/mnt/cache/appdata/comfyui-multivibe}/user:/state/user
+      - ${COMFY_DATA_ROOT:-/mnt/cache/appdata/comfyui-multivibe}/temp:/state/temp
+      - ${COMFY_DATA_ROOT:-/mnt/cache/appdata/comfyui-multivibe}/output:/outputs
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: '3'
