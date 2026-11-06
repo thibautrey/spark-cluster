@@ -1,0 +1,16 @@
+{
+  "model_id": "groxaxo/qwen3-embed-8b-gptq",
+  "served_model_name": "qwen3-embedding-8b",
+  "bits_per_weight": 4,
+  "context_length": 8192,
+  "concurrent_sequences": 8,
+  "tensor_parallel": 2,
+  "pipeline_parallel": 1,
+  "gpu_memory_utilization": 0.38,
+  "memory_budget_mode": "fixed",
+  "cpu_offload_gib": 1,
+  "max_num_seqs": 8,
+  "max_num_batched_tokens": 1024,
+  "engine_id": "vllm",
+  "cuda_graphs": false
+}
