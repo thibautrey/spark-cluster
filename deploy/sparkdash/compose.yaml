@@ -1,0 +1,32 @@
+services:
+  sparkdash:
+    image: ${SPARKDASH_IMAGE:-sparkdash-operator:da20ac5}
+    container_name: sparkdash
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      BIND_HOST: 127.0.0.1
+      PORT: "5555"
+      SPARKDASH_ALLOWED_HOSTS: sparkcluster.lan
+      SSH_IDENTITY_FILE: /root/.ssh/id_ed25519
+      NODE_ENV: production
+    volumes:
+      - ${SPARKDASH_CONFIG_DIR:-/mnt/user/appdata/sparkdash}/config:/app/config
+      - ${SPARKDASH_CONFIG_DIR:-/mnt/user/appdata/sparkdash}/ssh:/root/.ssh:ro
+
+  operator-router:
+    image: ${NGINX_IMAGE:-nginx:1.29.5-alpine}
+    container_name: sparkdash-operator-router
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "101:101"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - ./front-proxy.conf:/etc/nginx/nginx.conf:ro
+      - ./proxy_params.conf:/etc/nginx/proxy_params.conf:ro
