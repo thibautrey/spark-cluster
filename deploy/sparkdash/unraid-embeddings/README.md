@@ -23,8 +23,11 @@ vectors and the same checkpoint. The gateway remains
 The private vLLM port remains loopback-only. Other GPU services are preserved.
 
 The deployed TP=2 profile uses eager execution, a 1024-token scheduling batch
-and 1 GiB CPU offload per rank to coexist with the retained Whisper runtime.
-Its 0.38 GPU fraction applies to each card. This is tensor parallelism, not two
+and no CPU offload. Its 0.47 GPU fraction applies to each card. Tower controller
+uses `SPARK_CLUSTER_MODEL_USABLE_MEMORY_FRACTION=0.9`; the combined reservations
+include Whisper (3 GiB), Wolf and driver memory, retaining at least 0.8 GiB
+physical headroom per card. Sparkdash uses `llmHost: 127.0.0.1` to probe the
+private runtime from its host network namespace. This is tensor parallelism, not two
 independent replicas; it does not imply twice the throughput.
 
 Changing a busy retained runtime requires a maintenance window: allow active
