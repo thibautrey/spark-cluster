@@ -277,7 +277,7 @@ class ExternalRuntimeService:
                     state = health.json()
                     if (
                         not isinstance(state, dict)
-                        or state.get("ok") is not True
+                        or not (state.get("ok") is True or state.get("status") == "ok")
                         or state.get("fatal")
                     ):
                         raise ValueError("The runtime is unhealthy; inference is unavailable")

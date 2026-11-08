@@ -24,6 +24,60 @@ MAX_TEXT = 32_768
 MAX_BYTES = 2 * 1024 * 1024
 
 
+def _health_ok(health: dict) -> bool:
+    return (health.get("ok") is True or health.get("status") == "ok") and not health.get("fatal")
+
+
+def _uptime(health: dict) -> float | None:
+    for key in ("uptime_s", "prompt_tokens_total"):
+        value = health.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def _idle(health: dict) -> bool:
+    live = health.get("live")
+    if not isinstance(live, dict):
+        live = {}
+    inflight = health.get("inflight")
+    queued = health.get("queued")
+    if inflight is None:
+        inflight = live.get("connections", 0)
+    if queued is None:
+        queued = live.get("waiting", 0)
+    if isinstance(queued, (int, float)) and queued > 0:
+        return False
+    decode = live.get("decode_tokens_per_second", 0)
+    prefill = live.get("prefill_tokens_per_second", 0)
+    if isinstance(decode, (int, float)) and decode > 0:
+        return False
+    if isinstance(prefill, (int, float)) and prefill > 0:
+        return False
+    # Legacy Strata health exposes explicit inflight/queued/idle_s.
+    if "live" not in health and isinstance(inflight, (int, float)) and inflight > 0:
+        return False
+    idle_s = health.get("idle_s")
+    if isinstance(idle_s, (int, float)) and idle_s < 5:
+        return False
+    return True
+
+
+def _model_matches(profile_model: str | None, models: set[str]) -> bool:
+    if not profile_model:
+        return False
+    if profile_model in models:
+        return True
+    normalized = profile_model.lower().replace("_", "-")
+    for model in models:
+        candidate = model.lower().replace("_", "-")
+        if normalized == candidate:
+            return True
+        if normalized.startswith(candidate + "-") or candidate.startswith(normalized + "-"):
+            return True
+    return False
+
+
 class PrefixWarmup:
     def __init__(self, root: Path, external):
         self.root = root
@@ -193,9 +247,20 @@ class PrefixWarmup:
             await asyncio.gather(*self.pending, return_exceptions=True)
 
     async def sample(self) -> None:
-        cluster = self.external.registry.active()
-        if not cluster or not self.external.configured(cluster):
+        if not self.external:
             return
+        try:
+            clusters = [
+                cluster
+                for cluster in self.external.registry.list()
+                if self.external.configured(cluster)
+            ]
+        except AttributeError:
+            return
+        for cluster in clusters:
+            await self._sample_cluster(cluster)
+
+    async def _sample_cluster(self, cluster) -> None:
         base = self.external.base_url(cluster).removesuffix("/v1")
         transport = self.transport or self.external.transport
         async with httpx.AsyncClient(timeout=3, transport=transport, trust_env=False) as client:
@@ -203,18 +268,16 @@ class PrefixWarmup:
                 response = await client.get(base + "/health")
                 response.raise_for_status()
                 health = response.json()
-                if health.get("ok") is not True or health.get("fatal"):
+                if not _health_ok(health):
                     return
-                uptime = health.get("uptime_s")
-                if not isinstance(uptime, (int, float)):
+                uptime = _uptime(health)
+                if uptime is None:
                     return
                 previous = self.last_uptime.get(cluster.id)
                 if previous is not None and uptime < previous - 1:
                     self.attempted.clear()
                 self.last_uptime[cluster.id] = uptime
-                if health.get("inflight") != 0 or health.get("queued", 0) != 0:
-                    return
-                if health.get("idle_s") is not None and health["idle_s"] < 5:
+                if not _idle(health):
                     return
                 probe = await self.external.probe(cluster)
                 if probe.status != "ready":
@@ -224,7 +287,7 @@ class PrefixWarmup:
                     profiles = sorted(self._read(), key=lambda p: p.get("seen", 0), reverse=True)
                 for profile in profiles:
                     key = cluster.id + ":" + profile["id"]
-                    if key in self.attempted or profile.get("model") not in models:
+                    if key in self.attempted or not _model_matches(profile.get("model"), models):
                         continue
                     # Mark before dispatch: a timeout is not a reason for an endless warmup loop.
                     self.attempted.add(key)
