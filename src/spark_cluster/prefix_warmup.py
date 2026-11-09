@@ -94,7 +94,7 @@ class PrefixWarmup:
         self.results: dict[str, dict] = {}
         self.pending: set[asyncio.Task] = set()
         self.transport = None
-        self.ttl_seconds = max(0.0, float(os.getenv("SPARK_PREFIX_WARMUP_TTL_S", "172800")))
+        self.ttl_seconds = max(0.0, float(os.getenv("SPARK_PREFIX_WARMUP_TTL_S", "2592000")))
         self.top_profiles = max(1, int(os.getenv("SPARK_PREFIX_WARMUP_TOP_N", "3")))
         self.enabled = os.getenv("SPARK_PREFIX_WARMUP_ENABLED", "1").strip().lower() not in {
             "0",
