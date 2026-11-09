@@ -232,3 +232,58 @@ async def test_warmup_visits_every_configured_cluster(tmp_path):
     await service.sample()
     assert len(calls) == 2
     assert {call[0] for call in calls} == {"Bearer key-1", "Bearer key-2"}
+
+
+async def test_warmup_repeats_after_ttl_and_limits_to_top_profiles(tmp_path):
+    config, registry, cluster = remote_registry(tmp_path)
+    external = ExternalRuntimeService(config, registry)
+    calls = []
+    health = {
+        "status": "ok",
+        "prompt_tokens_total": 1000,
+        "live": {
+            "connections": 0,
+            "waiting": 0,
+            "decode_tokens_per_second": 0,
+            "prefill_tokens_per_second": 0,
+        },
+    }
+
+    def handler(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json=health)
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"id": "DeepSeek-V4.1-Flash-1017", "object": "model"}],
+                },
+            )
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "length"}],
+                "usage": {"prompt_tokens": 2000, "prompt_tokens_details": {"cached_tokens": 1984}},
+            },
+        )
+
+    external.transport = httpx.MockTransport(handler)
+    await external.configure(cluster.id, ExternalRuntimeRequest(api_key="secret-key"))
+    service = PrefixWarmup(tmp_path / "profiles", external)
+    for app, seen in (("hot", 5), ("warm", 3), ("cold", 1)):
+        for _ in range(seen):
+            service.remember(payload(app=app))
+    service.top_profiles = 2
+    service.ttl_seconds = 3600
+    await service.sample()
+    assert len(calls) == 1
+    await service.sample()
+    assert len(calls) == 2
+    await service.sample()
+    assert len(calls) == 2  # both top profiles are inside the TTL
+    service.ttl_seconds = 0
+    await service.sample()
+    assert len(calls) == 3  # the hottest profile is re-warmed after the TTL
+    assert all("cold" not in json.dumps(call) for call in calls)

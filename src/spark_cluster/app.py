@@ -1620,12 +1620,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except TimeoutError:
                 return model_pool.cache or {"models": []}
 
-        cluster = cluster_registry.active()
         inventory, attached = await asyncio.gather(
             pool_catalog(),
-            external_runtime.models(cluster)
-            if cluster is not None
-            else asyncio.sleep(0, result=[]),
+            external_runtime.all_models(),
         )
         data = list(attached)
         seen = {str(item.get("id")) for item in data if item.get("id")}

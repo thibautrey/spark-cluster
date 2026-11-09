@@ -351,3 +351,32 @@ def test_model_discovery_survives_a_stalled_secondary_pool(tmp_path, monkeypatch
             "deepseek-v4.1-flash",
             "retained-secondary",
         }
+
+
+async def test_matching_model_searches_every_configured_cluster(tmp_path):
+    config, registry, first = remote_registry(tmp_path)
+    second = registry.add_remote(
+        name="Second",
+        endpoint="http://192.168.1.68:30080",
+        head_address="192.168.1.68",
+        hardware="dgx-spark",
+        activate=True,
+    )
+    service = ExternalRuntimeService(config, registry)
+
+    def handler(request):
+        host = request.url.host
+        model_id = "first-model" if host == "192.168.1.59" else "second-model"
+        if request.url.path == "/v1/models":
+            return json_response({"object": "list", "data": [{"id": model_id, "object": "model"}]})
+        return json_response({"status": "ok", "model_ids": [model_id]})
+
+    service.transport = httpx.MockTransport(handler)
+    await service.configure(first.id, ExternalRuntimeRequest(api_key="first-key"))
+    await service.configure(second.id, ExternalRuntimeRequest(api_key="second-key"))
+
+    assert (await service.matching_model("first-model"))[0].id == first.id
+    assert (await service.matching_model("second-model"))[0].id == second.id
+    assert (await service.matching_model("missing-model")) is None
+    catalog = await service.all_models()
+    assert {model["id"] for model in catalog} == {"first-model", "second-model"}

@@ -311,14 +311,40 @@ class ExternalRuntimeService:
             for model in probe.models
         ]
 
+    async def all_models(self) -> list[dict]:
+        """Every configured runtime's catalog, the active cluster first, without duplicate ids."""
+        seen: set[str] = set()
+        result: list[dict] = []
+        active = self.registry.active()
+        ordered = [active] if active is not None else []
+        ordered.extend(
+            cluster for cluster in self.registry.list() if active is None or cluster.id != active.id
+        )
+        for cluster in ordered:
+            for model in await self.models(cluster):
+                key = str(model.get("id", ""))
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                result.append(model)
+        return result
+
     async def matching_model(self, reference: str) -> tuple[ClusterTarget, dict] | None:
-        cluster = self.registry.active()
-        if cluster is None or not self.configured(cluster):
-            return None
+        """Route by model id across every configured runtime, the active cluster first."""
         wanted = reference.strip().casefold()
-        for model in (await self.probe(cluster)).models:
-            if str(model.get("id", "")).casefold() == wanted:
-                return cluster, model
+        if not wanted:
+            return None
+        active = self.registry.active()
+        ordered = [active] if active is not None else []
+        ordered.extend(
+            cluster for cluster in self.registry.list() if active is None or cluster.id != active.id
+        )
+        for cluster in ordered:
+            if not self.configured(cluster):
+                continue
+            for model in (await self.probe(cluster)).models:
+                if str(model.get("id", "")).casefold() == wanted:
+                    return cluster, model
         return None
 
     async def chat(

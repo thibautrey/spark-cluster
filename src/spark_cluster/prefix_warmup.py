@@ -89,11 +89,19 @@ class PrefixWarmup:
         self.external = external
         self.lock = threading.RLock()
         self.task: asyncio.Task | None = None
-        self.attempted: set[str] = set()
+        self.attempted: dict[str, float] = {}
         self.last_uptime: dict[str, float] = {}
         self.results: dict[str, dict] = {}
         self.pending: set[asyncio.Task] = set()
         self.transport = None
+        self.ttl_seconds = max(0.0, float(os.getenv("SPARK_PREFIX_WARMUP_TTL_S", "600")))
+        self.top_profiles = max(1, int(os.getenv("SPARK_PREFIX_WARMUP_TOP_N", "3")))
+        self.enabled = os.getenv("SPARK_PREFIX_WARMUP_ENABLED", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
 
     def observe(self, payload: dict) -> None:
         if len(self.pending) >= 8:
@@ -233,6 +241,9 @@ class PrefixWarmup:
             "last_results": list(self.results.values()),
             "max_profiles": MAX_PROFILES,
             "max_text_characters": MAX_TEXT,
+            "ttl_seconds": self.ttl_seconds,
+            "top_profiles": self.top_profiles,
+            "enabled": self.enabled,
             "policy": (
                 "Private text/tool prefixes only; one-token warmup while idle. No tools execute."
             ),
@@ -252,7 +263,7 @@ class PrefixWarmup:
             await asyncio.gather(*self.pending, return_exceptions=True)
 
     async def sample(self) -> None:
-        if not self.external:
+        if not self.external or not self.enabled:
             return
         try:
             clusters = [
@@ -290,12 +301,17 @@ class PrefixWarmup:
                 models = {str(m["id"]) for m in probe.models}
                 with self.lock:
                     profiles = sorted(self._read(), key=lambda p: p.get("seen", 0), reverse=True)
+                profiles = profiles[: self.top_profiles]
+                now = time.monotonic()
                 for profile in profiles:
                     key = cluster.id + ":" + profile["id"]
-                    if key in self.attempted or not _model_matches(profile.get("model"), models):
+                    last = self.attempted.get(key)
+                    if last is not None and now - last < self.ttl_seconds:
+                        continue
+                    if not _model_matches(profile.get("model"), models):
                         continue
                     # Mark before dispatch: a timeout is not a reason for an endless warmup loop.
-                    self.attempted.add(key)
+                    self.attempted[key] = now
                     start = time.monotonic()
                     result = {"id": profile["id"], "model": profile["model"], "ok": False}
                     try:
