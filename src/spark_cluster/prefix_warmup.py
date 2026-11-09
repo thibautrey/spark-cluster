@@ -48,14 +48,19 @@ def _idle(health: dict) -> bool:
         queued = live.get("waiting", 0)
     if isinstance(queued, (int, float)) and queued > 0:
         return False
-    decode = live.get("decode_tokens_per_second", 0)
-    prefill = live.get("prefill_tokens_per_second", 0)
-    if isinstance(decode, (int, float)) and decode > 0:
+    max_batch = health.get("max_batch_size")
+    if (
+        isinstance(max_batch, (int, float))
+        and isinstance(inflight, (int, float))
+        and inflight >= max_batch
+    ):
         return False
-    if isinstance(prefill, (int, float)) and prefill > 0:
-        return False
+    # TensorFold exposes live batch capacity instead of explicit idle seconds.
+    # A one-token warmup can use a free batch slot without waiting for total idleness.
+    if "live" in health:
+        return True
     # Legacy Strata health exposes explicit inflight/queued/idle_s.
-    if "live" not in health and isinstance(inflight, (int, float)) and inflight > 0:
+    if isinstance(inflight, (int, float)) and inflight > 0:
         return False
     idle_s = health.get("idle_s")
     if isinstance(idle_s, (int, float)) and idle_s < 5:
@@ -298,7 +303,7 @@ class PrefixWarmup:
                             base + "/v1/chat/completions",
                             json=profile["body"],
                             headers=self.external._headers(cluster),
-                            timeout=60,
+                            timeout=300,
                         )
                         reply.raise_for_status()
                         value = reply.json()
