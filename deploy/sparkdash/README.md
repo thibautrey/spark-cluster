@@ -11,6 +11,13 @@ only model IDs and container names are returned. Existing vLLM discovery is
 preserved. Remote Linux hosts can report resident models with LLM monitoring
 disabled; distributed workers remain excluded to avoid duplicate reporting.
 
+Linux host nodes also report the running containers of the Docker Compose
+project `codex_voice_stack` through the existing runtime inventory. Tower's
+voice services (`codex-voice`, TTS, Wyoming, EchoMuse) appear in the
+"Model runtimes" panel with their service name, port and Docker health, and as
+runtime chips on the Overview card. The probe is read-only and does not start,
+stop or change any container.
+
 Master (`gb10-qwen`, retained as a stable configuration ID) is a standalone
 media host with `llmMonitoring: false`. The obsolete
 `spark-cluster-bridge.service` Qwen bridge is disabled. Its image/video runtime

@@ -124,3 +124,82 @@ def test_media_only_host_is_polled_without_enabling_worker_discovery():
                 'm._residentModelsEnabled({platform:"linux",isLocal:true})]));')
         result = subprocess.check_output(["node", "--input-type=module", "-e", code], text=True)
         assert json.loads(result) == [True, False, False, False]
+
+
+def voice_services(containers, unavailable=False):
+    with tempfile.TemporaryDirectory() as directory:
+        target = Path(directory) / "collector.js"
+        source = (ROOT / "tests/fixtures/sparkdash-resident-pinned.js").read_text()
+        source += "\n/** Separates `df` output from the block-device counters in the remote storage command. */\n"
+        source += "class SystemCollector {\n  /** Collect GPU metrics (temperature, usage, power, VRAM). */\n  async collectGpu() {}\n}\n"
+        target.write_text(source)
+        command = ["node", str(ROOT / "deploy/sparkdash/enhance-resident-models.mjs"), str(target)]
+        subprocess.run(command, check=True, capture_output=True)
+        patched = target.read_text()
+        subprocess.run(command, check=True, capture_output=True)
+        assert target.read_text() == patched
+    program = re.search(r"export const VOICE_SERVICES_CMD = `python3 - <<'PY'\n(.*?)\nPY`;", patched, re.S).group(1)
+    program = re.sub(r"\$\{(VOICE_SERVICES_\w+)\}", lambda m: "20", program)
+    calls = []
+
+    def fake(args, **kwargs):
+        calls.append(args)
+        if unavailable:
+            raise OSError("docker unavailable")
+        return "a\nb\nc\n" if args[1] == "ps" else json.dumps(containers)
+
+    output = io.StringIO()
+    try:
+        with patch("subprocess.check_output", side_effect=fake), contextlib.redirect_stdout(output):
+            exec(compile(program, "voice-services", "exec"), {})
+    except SystemExit:
+        pass
+    raw = output.getvalue().strip()
+    return (json.loads(raw) if raw else []), calls
+
+
+def test_voice_stack_services_are_discovered_from_compose_project():
+    containers = [
+        {"Name": "/codex-voice",
+         "Config": {"Image": "codex_voice_stack-codex-voice",
+                    "Labels": {"com.docker.compose.service": "codex-voice"},
+                    "Env": ["PORT=8780", "SERVER_TLS_PORT=8770", "API_PORT=8768"]},
+         "HostConfig": {"NetworkMode": "host"},
+         "State": {"Status": "running", "Health": {"Status": "healthy"}, "Pid": 123}},
+        {"Name": "/codex-voice-tts",
+         "Config": {"Image": "speaches",
+                    "Labels": {"com.docker.compose.service": "speech-tts"},
+                    "Env": ["UVICORN_PORT=8782"]},
+         "HostConfig": {"NetworkMode": "host"},
+         "State": {"Status": "running", "Health": {"Status": "healthy"}, "Pid": 124}},
+        {"Name": "/codex-voice-wyoming",
+         "Config": {"Image": "wyoming",
+                    "Labels": {"com.docker.compose.service": "wyoming-openai"},
+                    "Env": ["WYOMING_URI=tcp://192.168.1.149:10300"]},
+         "HostConfig": {"NetworkMode": "host"},
+         "State": {"Status": "running", "Pid": 125}},
+        {"Name": "/echomuse-controller",
+         "Config": {"Image": "echomuse",
+                    "Labels": {"com.docker.compose.service": "echomuse-controller"},
+                    "Env": ["PORT=8780", "API_PORT=8768", "SERVER_PORT=8767"]},
+         "HostConfig": {"NetworkMode": "host"},
+         "State": {"Status": "running", "Pid": 126}},
+    ]
+    result, calls = voice_services(containers)
+    assert calls[0][:3] == ["docker", "ps", "-q"]
+    assert "label=com.docker.compose.project=codex_voice_stack" in calls[0]
+    assert result == [
+        {"name": "codex-voice", "label": "codex-voice", "pid": 123, "port": 8780,
+         "state": "serving", "command": "codex_voice_stack-codex-voice"},
+        {"name": "codex-voice-tts", "label": "speech-tts", "pid": 124, "port": 8782,
+         "state": "serving", "command": "speaches"},
+        {"name": "codex-voice-wyoming", "label": "wyoming-openai", "pid": 125, "port": 10300,
+         "state": "running", "command": "wyoming"},
+        {"name": "echomuse-controller", "label": "echomuse-controller", "pid": 126, "port": 8768,
+         "state": "running", "command": "echomuse"},
+    ]
+
+
+def test_unavailable_voice_stack_returns_no_services():
+    result, _ = voice_services([], unavailable=True)
+    assert result == []
