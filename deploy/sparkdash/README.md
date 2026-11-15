@@ -1,7 +1,7 @@
 # Sparkdash operator deployment
 
-`build-pinned.sh` builds the reviewed upstream revision and applies the small
-resident-model overlay. The overlay fails the build if either upstream seam
+`build-pinned.sh` builds the reviewed upstream revision (v2.90.0, `24daeb5`) and
+applies the small resident-model overlay. The overlay fails the build if either upstream seam
 changes; it does not replace the native UI or invent an LLM runtime for media.
 
 The native resident-model rows now include running `spark-media` containers.
@@ -33,3 +33,12 @@ docker build -f Dockerfile.resident-models -t sparkdash-operator:media-residents
 
 Set `SPARKDASH_IMAGE` in the deployment `.env`, then recreate only `sparkdash`.
 Inference containers and the front proxy do not need restarting.
+
+## Upstream realignment
+
+The pin moved from `da20ac5` to v2.90.0 (`24daeb5`). Upstream now ships
+`src/shared/mainFilesystem.js`, so the local shim that used to be injected for
+`e89f8d1` is gone; the overlay itself was unchanged and still patches the same two
+seams (`RESIDENT_MODELS_CMD` in `SystemCollector`, the resident/runtime poll in
+`SparkMonitor`). `SPARKDASH_REF=main` follows public main when you want to test an
+unreviewed tip; the default remains a reviewed revision.

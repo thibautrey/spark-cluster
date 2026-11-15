@@ -1,4 +1,4 @@
-ARG SPARKDASH_BASE=sparkdash-operator:da20ac5
+ARG SPARKDASH_BASE=sparkdash-upstream:24daeb5
 FROM ${SPARKDASH_BASE}
 COPY enhance-resident-models.mjs /tmp/enhance-resident-models.mjs
 RUN node /tmp/enhance-resident-models.mjs /app/server/collectors/SystemCollector.js /app/server/sparks/SparkMonitor.js \

@@ -1,6 +1,6 @@
 services:
   sparkdash:
-    image: ${SPARKDASH_IMAGE:-sparkdash-operator:da20ac5}
+    image: ${SPARKDASH_IMAGE:-sparkdash-operator:24daeb5-voice-runtimes}
     container_name: sparkdash
     restart: unless-stopped
     network_mode: host
@@ -12,6 +12,8 @@ services:
       SPARKDASH_ALLOWED_HOSTS: sparkcluster.lan
       SSH_IDENTITY_FILE: /root/.ssh/id_ed25519
       NODE_ENV: production
+      # Cost compare reads the hosted-model price catalog; it never fetches unless set to 1.
+      MODEL_PRICES_FETCH: ${MODEL_PRICES_FETCH:-0}
     volumes:
       - ${SPARKDASH_CONFIG_DIR:-/mnt/user/appdata/sparkdash}/config:/app/config
       - ${SPARKDASH_CONFIG_DIR:-/mnt/user/appdata/sparkdash}/ssh:/root/.ssh:ro

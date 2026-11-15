@@ -12,11 +12,12 @@ monitors and starts model runtimes. The runtimes or Spark Cluster supply inferen
 
 ## Pinned sparkDash
 
-The deployed source is `MiaAI-Lab/sparkDash` commit
-`da20ac5b4940bd9ff349fdb020e32252dd71fa21`. Its successor `e89f8d1` was evaluated
-first but failed the upstream Docker build because `SparkCard.tsx` imported the
-missing module `src/shared/mainFilesystem`. Re-evaluate a newer upstream revision
-before changing the pin.
+The deployed source is `MiaAI-Lab/sparkDash` release v2.90.0, commit
+`24daeb57390a33b414cec214200625b0a3dcb736`. The earlier pin `da20ac5` and the
+interim `e89f8d1` both predate the upstream fix that committed
+`src/shared/mainFilesystem.js`; v2.90.0 builds unmodified, so the local shim under
+`deploy/sparkdash/patches/` was removed. `SPARKDASH_REF=main` builds whatever the
+public main is at that moment; the default stays a reviewed revision.
 
 Build and run from the repository:
 
