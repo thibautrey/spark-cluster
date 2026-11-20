@@ -36,16 +36,36 @@ def test_identical_start_retains_unretained_runtime():
 
 def test_unavailable_placement_does_not_mutate_preferences():
     module = launcher()
+    module.PLAN_ATTEMPTS = 2
+    module.PLAN_RETRY_SECONDS = 0
     for plan in [{"compatible": False, "reason": "capacity"},
                  {"compatible": True, "waiting": True, "reason": "busy"}]:
-        with patch.object(module, "call", side_effect=[{"clusters": []}, plan]) as call:
+        with patch.object(module, "call", side_effect=[{"clusters": []}] + [plan] * 2) as call:
             try:
                 module.main("start")
             except RuntimeError:
                 pass
             else:
                 raise AssertionError("Unavailable placement must fail before mutation")
-            assert call.call_count == 2
+        expected = ["GET", "POST"] if not plan["compatible"] else ["GET", "POST", "POST"]
+        assert [c.args[0] for c in call.call_args_list] == expected
+        assert all(c.args[1] != "/api/v1/pool/load" for c in call.call_args_list)
+
+
+def test_placement_retries_while_a_stopped_runtime_releases_vram():
+    module = launcher()
+    module.PLAN_ATTEMPTS = 3
+    module.PLAN_RETRY_SECONDS = 0
+    plans = [{"compatible": True, "waiting": True, "reason": "busy"},
+             {"compatible": True, "waiting": False, "reason": None}]
+    inventory = {"clusters": [], "jobs": [{"id": "job-1", "status": "ready"}]}
+    calls = [{"clusters": []}, plans[0], plans[1], {}, {"id": "job-1"}, inventory, {}]
+    with patch.object(module, "call", side_effect=calls) as call:
+        module.main("start")
+    methods = [(c.args[0], c.args[1]) for c in call.call_args_list]
+    assert methods[1] == ("POST", "/api/v1/pool/node/plan")
+    assert methods[2] == ("POST", "/api/v1/pool/node/plan")
+    assert ("POST", "/api/v1/pool/load") in methods
 
 
 def test_stop_uses_pool_unload():
