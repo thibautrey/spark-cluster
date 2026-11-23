@@ -121,6 +121,62 @@ async def test_warmup_waits_for_idle_runs_once_and_rearms_after_runtime_restart(
     assert len(calls) == 2
 
 
+async def test_warmup_runs_against_vllm_metrics_when_health_body_is_empty(tmp_path):
+    """vLLM /health has no body; /metrics carries restart and idle signals instead."""
+    config, registry, cluster = remote_registry(tmp_path)
+    external = ExternalRuntimeService(config, registry)
+    calls = []
+    metrics = {
+        "started_at": 1_700_000_000.0,
+        "running": 0.0,
+        "waiting": 0.0,
+    }
+
+    def handler(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, content=b"")
+        if request.url.path == "/metrics":
+            body = (
+                "# HELP process_start_time_seconds Start time of the process\n"
+                "# TYPE process_start_time_seconds gauge\n"
+                f"process_start_time_seconds {metrics['started_at']}\n"
+                'vllm:num_requests_running{engine="0",model_name="deepseek-v4.1-flash"} '
+                f"{metrics['running']}\n"
+                'vllm:num_requests_waiting{engine="0",model_name="deepseek-v4.1-flash"} '
+                f"{metrics['waiting']}\n"
+            )
+            return httpx.Response(200, content=body.encode())
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json=MODELS)
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "length"}],
+                "usage": {"prompt_tokens": 2000, "prompt_tokens_details": {"cached_tokens": 1984}},
+            },
+        )
+
+    external.transport = httpx.MockTransport(handler)
+    await external.configure(cluster.id, ExternalRuntimeRequest(api_key="secret-key"))
+    service = PrefixWarmup(tmp_path / "profiles", external)
+    service.remember(payload())
+    await service.sample()
+    assert len(calls) == 1
+    assert calls[0]["max_tokens"] == 1
+
+    # A busy runtime reported only through metrics must not be warmed.
+    metrics.update(running=2.0)
+    service.ttl_seconds = 0
+    await service.sample()
+    assert len(calls) == 1
+
+    # A process restart re-arms warmup even though /health never reports uptime.
+    metrics.update(running=0.0, started_at=1_700_003_600.0)
+    await service.sample()
+    assert len(calls) == 2
+
+
 def test_reasoning_modes_keep_distinct_exact_prefix_profiles(tmp_path):
     service = PrefixWarmup(tmp_path / "profiles", None)
     high = payload()

@@ -19,13 +19,16 @@ from pathlib import Path
 
 import httpx
 
+from .external_runtime import health_document, health_state_ready
+
 MAX_PROFILES = 12
 MAX_TEXT = 32_768
 MAX_BYTES = 2 * 1024 * 1024
 
 
 def _health_ok(health: dict) -> bool:
-    return (health.get("ok") is True or health.get("status") == "ok") and not health.get("fatal")
+    """Idle sampling needs no declared failure; an empty body is still live."""
+    return health_state_ready(health)
 
 
 def _uptime(health: dict) -> float | None:
@@ -34,6 +37,36 @@ def _uptime(health: dict) -> float | None:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
     return None
+
+
+def _metrics_facts(body: str) -> dict:
+    """Restart marker and live request counts from a Prometheus text body.
+
+    Engines that answer `/health` with an empty body (vLLM does) expose no
+    uptime, inflight or queue there, but their metrics still carry the process
+    start time and running/waiting request gauges.
+    """
+    facts: dict[str, float] = {}
+    for line in body.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("{", 1)[0].split(" ", 1)[0]
+        if name not in {
+            "process_start_time_seconds",
+            "vllm:num_requests_running",
+            "vllm:num_requests_waiting",
+        }:
+            continue
+        try:
+            value = float(line.rsplit(" ", 1)[-1])
+        except ValueError:
+            continue
+        if name == "process_start_time_seconds":
+            facts["started_at"] = value
+            continue
+        key = "running" if name == "vllm:num_requests_running" else "waiting"
+        facts[key] = facts.get(key, 0.0) + value  # Sum across engine series.
+    return facts
 
 
 def _idle(health: dict) -> bool:
@@ -276,6 +309,16 @@ class PrefixWarmup:
         for cluster in clusters:
             await self._sample_cluster(cluster)
 
+    async def _metrics(self, client, cluster, base: str) -> dict:
+        try:
+            response = await client.get(
+                base + "/metrics", headers=self.external._headers(cluster), timeout=3
+            )
+            response.raise_for_status()
+        except (httpx.HTTPError, ValueError):
+            return {}
+        return _metrics_facts(response.text)
+
     async def _sample_cluster(self, cluster) -> None:
         base = self.external.base_url(cluster).removesuffix("/v1")
         transport = self.transport or self.external.transport
@@ -283,10 +326,20 @@ class PrefixWarmup:
             try:
                 response = await client.get(base + "/health")
                 response.raise_for_status()
-                health = response.json()
+                health = health_document(response)
                 if not _health_ok(health):
                     return
                 uptime = _uptime(health)
+                if uptime is None:
+                    facts = await self._metrics(client, cluster, base)
+                    started_at = facts.get("started_at")
+                    if started_at:
+                        uptime = time.time() - started_at
+                    # An empty health body still has to prove the runtime is idle.
+                    health = {
+                        "inflight": facts.get("running", 0),
+                        "queued": facts.get("waiting", 0),
+                    }
                 if uptime is None:
                     return
                 previous = self.last_uptime.get(cluster.id)

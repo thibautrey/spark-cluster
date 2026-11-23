@@ -274,12 +274,7 @@ class ExternalRuntimeService:
                         self.base_url(cluster).removesuffix("/v1") + "/health"
                     )
                     health.raise_for_status()
-                    state = health.json()
-                    if (
-                        not isinstance(state, dict)
-                        or not (state.get("ok") is True or state.get("status") == "ok")
-                        or state.get("fatal")
-                    ):
+                    if not health_ready(health):
                         raise ValueError("The runtime is unhealthy; inference is unavailable")
                 result = ProbeResult(
                     status="ready",
@@ -421,6 +416,62 @@ class ExternalRuntimeService:
     def _headers(self, cluster: ClusterTarget) -> dict[str, str]:
         key = self.credentials.get(cluster.id)
         return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+# A 2xx health answer is liveness unless the document itself declares a failure.
+# vLLM (and some other engines) answer `/health` with an empty 200 body, so the
+# body must never be required, and only explicit failure markers fail closed.
+HEALTH_FAILURE_STATUSES = frozenset(
+    {
+        "error",
+        "fatal",
+        "failed",
+        "failure",
+        "unhealthy",
+        "down",
+        "unavailable",
+        "not ok",
+        "not_ok",
+        "notok",
+        "starting",
+        "initializing",
+        "loading",
+    }
+)
+
+
+def _declared_failure(value: object) -> bool:
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, str):
+        return value.strip().casefold() in {"false", "0", "no", "error", "failed", "fatal"}
+    return value is not None and value == 0
+
+
+def health_document(response: httpx.Response) -> dict:
+    """Parsed health document, or an empty one when the runtime sends no usable body."""
+    try:
+        state = response.json()
+    except ValueError:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def health_state_ready(state: dict) -> bool:
+    """Whether a parsed health document declares no failure."""
+    if state.get("fatal"):
+        return False
+    if "ok" in state and _declared_failure(state["ok"]):
+        return False
+    status = state.get("status")
+    if isinstance(status, str) and status.strip().casefold() in HEALTH_FAILURE_STATUSES:
+        return False
+    return True
+
+
+def health_ready(response: httpx.Response) -> bool:
+    """Whether a 2xx health answer carries no declared failure."""
+    return health_state_ready(health_document(response))
 
 
 def _context_length(models: tuple[dict, ...]) -> int | None:
