@@ -209,6 +209,71 @@ async def test_fatal_health_overrides_http_200_and_preserves_routing_identity(tm
     assert (await restarted.models(registry.get(cluster.id)))[0]["id"] == "deepseek-v4.1-flash"
 
 
+async def test_empty_health_body_is_liveness_and_keeps_attached_model_ready(tmp_path):
+    """vLLM answers /health with a 200 and an empty body; that is not a failure."""
+    config, registry, cluster = remote_registry(tmp_path)
+    service = ExternalRuntimeService(config, registry)
+    service.transport = httpx.MockTransport(runtime_handler([]))
+    await service.configure(cluster.id, ExternalRuntimeRequest(api_key="secret-key"))
+
+    def vllm_health(request):
+        if request.url.path == "/v1/models":
+            return json_response(MODELS)
+        return httpx.Response(200, headers={"content-type": "text/plain"})
+
+    service.transport = httpx.MockTransport(vllm_health)
+    service._probes.clear()
+    status = await service.status(cluster.id)
+    assert status.status == "ready"
+    assert status.model_ids == ["deepseek-v4.1-flash"]
+    assert status.error is None
+
+    # A non-JSON body that is not empty must be tolerated the same way.
+    service._probes.clear()
+    service.transport = httpx.MockTransport(
+        lambda request: (
+            json_response(MODELS)
+            if request.url.path == "/v1/models"
+            else httpx.Response(200, content=b"ok")
+        )
+    )
+    assert (await service.status(cluster.id)).status == "ready"
+
+
+async def test_declared_health_failure_still_fails_closed(tmp_path):
+    config, registry, cluster = remote_registry(tmp_path)
+    service = ExternalRuntimeService(config, registry)
+    service.transport = httpx.MockTransport(runtime_handler([]))
+    await service.configure(cluster.id, ExternalRuntimeRequest(api_key="secret-key"))
+
+    for payload in (
+        {"ok": False},
+        {"status": "unhealthy"},
+        {"ok": True, "fatal": "CudaFailed"},
+        {"status": "loading"},
+    ):
+        service.transport = httpx.MockTransport(
+            lambda request, payload=payload: (
+                json_response(MODELS)
+                if request.url.path == "/v1/models"
+                else json_response(payload)
+            )
+        )
+        service._probes.clear()
+        assert (await service.status(cluster.id)).status == "unreachable", payload
+
+    # The HTTP status stays authoritative even when the body looks healthy.
+    service.transport = httpx.MockTransport(
+        lambda request: (
+            json_response(MODELS)
+            if request.url.path == "/v1/models"
+            else httpx.Response(503, json={"ok": True})
+        )
+    )
+    service._probes.clear()
+    assert (await service.status(cluster.id)).status == "unreachable"
+
+
 def test_attached_fatal_runtime_returns_503_without_forwarding_inference(tmp_path):
     app = create_app(settings(tmp_path))
     seen = []
