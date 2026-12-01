@@ -87,7 +87,7 @@ cases live in `tests/test_inference_reliability.py`.
 
 On 2026-10-25, the new local `PoolResponse`/`forward_http` gateway code forwarded
 one JSON completion, one streaming completion and four concurrent streaming
-completions to the existing live `cce-compression` model. All six returned HTTP
+completions to the existing live compression model. All six returned HTTP
 200 and backend-reported token usage; all five streams included `[DONE]`.
 This validates forwarding against a real model. The new recovery supervisor has
 automated fault coverage and still requires deployment for live recovery evidence.
