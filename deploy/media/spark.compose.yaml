@@ -1,10 +1,7 @@
 name: spark-media
 services:
   runtime:
-    image: spark-media:comfy-0.44.0
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: spark-media:h3-263
     container_name: spark-media
     restart: unless-stopped
     network_mode: host
