@@ -1,9 +1,9 @@
-"""Authenticated media API and a memory-aware queue for a unified-memory Spark.
+"""Authenticated MiniMax-H3 media API and memory-aware queue for a DGX Spark.
 
-Image generation uses the OpenAI images API. Video creation/status/content use
-the existing MultiVibe chat transport with an explicit `video.operation` field;
-this keeps authentication and provider routing in MultiVibe without pretending
-video jobs are text generation or requiring an additional public proxy.
+The runtime owns a persistent FIFO queue and one or two ComfyUI child workers.
+Image requests use the H3 video model and return the first decoded frame; video
+requests return MP4 with synchronized audio. MultiVibe remains the public
+authenticated transport.
 """
 import asyncio
 import base64
@@ -26,17 +26,30 @@ from aiohttp import ClientSession, ClientTimeout, web
 from PIL import Image
 import psutil
 
-from workflows import FLUX, LTX, image_graph, video_graph
+from workflows import (H3_BASE, H3_FAST, H3_MODELS, h3_frames, h3_graph)
 
 GIB = 1024 ** 3
 STATE = Path(os.environ.get("STATE_ROOT", "/state"))
 OUTPUT = Path(os.environ.get("OUTPUT_ROOT", "/outputs"))
 COMFY = Path(os.environ.get("COMFY_ROOT", "/opt/ComfyUI"))
 HEADROOM = float(os.environ.get("MEDIA_HEADROOM_GIB", "12"))
+# Measured on GB10 (unified memory): a cold FastH3 load peaks at ~34 GiB and a
+# resident worker holds ~25 GiB; generation itself only needs a few GiB of
+# workspace. The 46+12 GiB budget used before the first successful run was a
+# guess and blocked every load on a Spark that already served an LLM.
+STARTUP_GIB = float(os.environ.get("MEDIA_STARTUP_GIB", "34"))
+WORKSPACE_GIB = float(os.environ.get("MEDIA_WORKSPACE_GIB", "8"))
+# Cold loads spike to ~34 GiB, so they must only start when a Spark has real
+# room (an LLM resident on the same unified pool leaves ~42 GiB). Warm workers
+# already own their weights and only need a small generation workspace.
+COLD_HEADROOM = float(os.environ.get("MEDIA_COLD_HEADROOM_GIB", "14"))
+WARM_HEADROOM = float(os.environ.get("MEDIA_WARM_HEADROOM_GIB", "4"))
 TOKEN = os.environ.get("MEDIA_API_KEY", "")
 SPECS = {
-    FLUX: {"port": 8189, "startup_gib": 28, "workspace_gib": 5, "modality": "image"},
-    LTX: {"port": 8190, "startup_gib": 72, "workspace_gib": 16, "modality": "video"},
+    H3_FAST: {"port": 8189, "startup_gib": STARTUP_GIB, "workspace_gib": WORKSPACE_GIB,
+              "modality": "image/video"},
+    H3_BASE: {"port": 8190, "startup_gib": STARTUP_GIB, "workspace_gib": WORKSPACE_GIB,
+              "modality": "image/video"},
 }
 log = logging.getLogger("spark-media")
 
@@ -51,19 +64,15 @@ def eviction_candidate(workers, selected):
     return min(candidates, key=lambda w: w.last_used, default=None)
 
 
-def dimensions(value, modality):
-    default = "1024x1024" if modality == "image" else "768x512"
+def h3_dimensions(value, default="768x768"):
     value = default if value in (None, "auto") else str(value)
     try:
         width, height = map(int, value.split("x"))
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="size must be WIDTHxHEIGHT")
-    multiple = 16 if modality == "image" else 32
-    maximum = 2048 if modality == "image" else 1280
-    if not all(256 <= x <= maximum and x % multiple == 0 for x in (width, height)):
-        raise web.HTTPBadRequest(text=f"Dimensions must be multiples of {multiple}, between 256 and {maximum}")
-    if modality == "video" and width * height > 1280 * 768:
-        raise web.HTTPBadRequest(text="Video resolution exceeds the configured Spark budget")
+    if not all(256 <= x <= 1344 and x % 32 == 0 for x in (width, height)):
+        raise web.HTTPBadRequest(
+            text="H3 dimensions must be multiples of 32 between 256 and 1344")
     return width, height
 
 
@@ -85,18 +94,19 @@ class Worker:
         for name in ("user", "temp", "input"):
             (directory / name).mkdir(exist_ok=True)
         (OUTPUT / self.model).mkdir(parents=True, exist_ok=True)
-        command = [sys.executable, str(COMFY / "main.py"), "--listen", "127.0.0.1",
+        command = [sys.executable, str(COMFY / "main.py"), "--listen", "0.0.0.0",
                    "--port", str(self.port), "--user-directory", str(directory / "user"),
                    "--input-directory", str(directory / "input"),
-                   "--temp-directory", str(directory / "temp"), "--output-directory", str(OUTPUT / self.model),
+                   "--temp-directory", str(directory / "temp"),
+                   "--output-directory", str(OUTPUT / self.model),
                    "--extra-model-paths-config", str(Path(__file__).with_name("models.yaml")),
-                   "--reserve-vram", str(HEADROOM), "--cache-ram", str(HEADROOM), str(HEADROOM),
-                   "--disable-all-custom-nodes", "--disable-auto-launch"]
+                   "--reserve-vram", "0.15", "--disable-dynamic-vram",
+                   "--disable-auto-launch"]
         with (directory / "worker.log").open("ab") as output:
             self.process = await asyncio.create_subprocess_exec(*command, cwd=COMFY,
                 stdout=output, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         log.info("started worker model=%s pid=%s", self.model, self.process.pid)
-        for _ in range(180):
+        for _ in range(300):
             if self.process.returncode is not None:
                 raise RuntimeError(f"Worker exited; see {directory / 'worker.log'}")
             try:
@@ -164,7 +174,7 @@ class Runtime:
             row = self.db.execute("SELECT data FROM jobs WHERE id=?", (str(job_id),)).fetchone()
             if row:
                 job = json.loads(row[0])
-        if not job or job["model"] != LTX:
+        if not job or job["model"] not in H3_MODELS:
             raise web.HTTPNotFound(text="Video job not found")
         return job
 
@@ -178,27 +188,17 @@ class Runtime:
         if worker and worker.process.returncode is not None:
             self.workers.pop(model)
             worker = None
-        required = SPECS[model]["workspace_gib"] if worker and worker.loaded else SPECS[model]["startup_gib"]
-        if worker and worker.loaded:
-            # Inspect current allocations rather than assuming the cache stayed
-            # resident. CPU offload and CUDA allocations share physical RAM here.
-            held = 0.0
-            try:
-                async with self.session.get(worker.url + "/system_stats") as response:
-                    stats = await response.json()
-                for device in stats.get("devices", []):
-                    held += max(0, device.get("torch_vram_total", 0) - device.get("torch_vram_free", 0)) / GIB
-            except (OSError, asyncio.TimeoutError):
-                pass
-            required = max(required, SPECS[model]["startup_gib"] - held)
-        if model == LTX:
-            r = job["request"]
-            scale = r["width"] * r["height"] * r["frames"] / (768 * 512 * 97)
-            required += max(0, scale - 1) * 16
-        while available_gib() < required + HEADROOM:
+        # A resident worker already owns its weights, so only the generation
+        # workspace has to be free; a cold worker must fit the whole pipeline.
+        loaded = bool(worker and worker.loaded)
+        required = SPECS[model]["workspace_gib"] if loaded else SPECS[model]["startup_gib"]
+        headroom = WARM_HEADROOM if loaded else COLD_HEADROOM
+        while available_gib() < required + headroom:
             victim = eviction_candidate(self.workers, model)
             if victim is None:
-                raise RuntimeError(f"Insufficient unified memory: {available_gib():.1f} GiB available; {required + HEADROOM:.1f} GiB required")
+                raise RuntimeError(
+                    f"Insufficient unified memory: {available_gib():.1f} GiB available; "
+                    f"{required + headroom:.1f} GiB required")
             await victim.stop()
             del self.workers[victim.model]
             await asyncio.sleep(2)
@@ -266,17 +266,16 @@ class Runtime:
             try:
                 worker = await self.prepare_worker(job)
                 r = job["request"]
-                if job["model"] == FLUX:
-                    artifacts = []
-                    for index in range(r["n"]):
-                        graph = image_graph(r["prompt"], r["width"], r["height"], (r["seed"] + index) % (2**63), job["id"])
-                        artifacts.extend(await self.execute_graph(worker, graph, job))
-                else:
-                    graph = video_graph(r["prompt"], r["width"], r["height"], r["frames"], r["fps"], r["seed"], job["id"])
-                    artifacts = await self.execute_graph(worker, graph, job)
+                graph = h3_graph(r["prompt"], r["width"], r["height"], r["frames"],
+                                 (r["seed"] + r.get("index", 0)) % (2**63), model=job["model"],
+                                 first_frame=r.get("first_frame"), last_frame=r.get("last_frame"),
+                                 output_kind=r.get("output_kind", "video"),
+                                 prefix=job["id"], steps=r.get("steps"))
+                artifacts = await self.execute_graph(worker, graph, job)
                 worker.loaded = True
                 worker.last_used = time.monotonic()
-                job.update(status="completed", progress=100, artifacts=artifacts, completed_at=int(time.time()))
+                job.update(status="completed", progress=100, artifacts=artifacts,
+                           completed_at=int(time.time()))
             except Exception as error:
                 log.exception("generation failed id=%s model=%s", job["id"], job["model"])
                 job.update(status="failed", error=str(error))
@@ -304,6 +303,10 @@ class Runtime:
     async def lifecycle(self, app):
         self.session = ClientSession(timeout=ClientTimeout(total=120, connect=10))
         self.tasks = [asyncio.create_task(self.consume()), asyncio.create_task(self.memory_guard())]
+        try:
+            await self.prepare_worker({"model": H3_FAST, "request": {}})
+        except Exception as error:
+            log.warning("H3 warm worker unavailable: %s", error)
         yield
         for task in self.tasks:
             task.cancel()
@@ -324,12 +327,13 @@ def prompt_text(value):
 
 
 def job_summary(job):
-    return {key: job[key] for key in ("id", "model", "status", "progress", "created_at", "completed_at", "error") if key in job}
+    return {key: job[key] for key in ("id", "model", "status", "progress",
+            "created_at", "completed_at", "error") if key in job}
 
 
-def chat_response(content, **extra):
+def chat_response(content, model=H3_FAST, **extra):
     return web.json_response({"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
-        "created": int(time.time()), "model": LTX, "choices": [{"index": 0, "finish_reason": "stop",
+        "created": int(time.time()), "model": model, "choices": [{"index": 0, "finish_reason": "stop",
         "message": {"role": "assistant", "content": json.dumps(content)}}],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, **extra})
 
@@ -351,22 +355,31 @@ def create_app(runtime):
         return web.json_response({"status": "ok"})
 
     async def models(request):
-        return web.json_response({"object": "list", "data": [{"id": model, "object": "model",
-            "created": 1793952000, "owned_by": "spark-media", "max_model_len": 32768,
-            "input_modalities": ["text"], "output_modalities": [spec["modality"]]} for model, spec in SPECS.items()]})
+        data = []
+        for model, spec in SPECS.items():
+            data.append({"id": model, "object": "model", "created": 1793952000,
+                "owned_by": "spark-media", "max_model_len": 32768,
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["image", "video"],
+                "label": H3_MODELS[model]["label"]})
+        return web.json_response({"object": "list", "data": data})
 
     async def status(request):
         return web.json_response({"available_gib": available_gib(), "headroom_gib": HEADROOM,
             "active_model": runtime.active, "queued": runtime.queue.qsize(),
             "workers": {model: {"pid": worker.process.pid if worker.process else None,
-                "loaded": worker.loaded, "port": worker.port} for model, worker in runtime.workers.items()},
+                "loaded": worker.loaded, "port": worker.port}
+                for model, worker in runtime.workers.items()},
             "comfy_version": "0.44.0"})
 
     async def images(request):
         body = await request.json()
-        if body.get("model") != FLUX:
-            raise web.HTTPBadRequest(text="This endpoint requires model " + FLUX)
-        width, height = dimensions(body.get("size"), "image")
+        model = str(body.get("model", "")).strip()
+        if model == "bigmama-image":
+            model = H3_FAST
+        if model not in H3_MODELS:
+            raise web.HTTPBadRequest(text="This endpoint requires " + " or ".join(H3_MODELS))
+        width, height = h3_dimensions(body.get("size"))
         output_format = str(body.get("output_format", "png")).lower()
         if output_format not in ("png", "jpeg", "webp"):
             raise web.HTTPBadRequest(text="Unsupported output_format")
@@ -375,24 +388,30 @@ def create_app(runtime):
         n = int(body.get("n", 1))
         if not 1 <= n <= 4:
             raise web.HTTPBadRequest(text="n must be between 1 and 4")
-        job = runtime.submit(FLUX, {"prompt": prompt_text(body.get("prompt")), "width": width,
-            "height": height, "n": n, "seed": int(body.get("seed", secrets.randbits(63)))})
-        future = runtime.futures[job["id"]]
-        result = await asyncio.shield(future)
-        if result["status"] != "completed":
-            return web.json_response({"error": {"message": result.get("error"), "type": "generation_error"}}, status=500)
+        seed = int(body.get("seed", secrets.randbits(63)))
+        prompt = prompt_text(body.get("prompt"))
+        jobs = [runtime.submit(model, {"prompt": prompt, "width": width, "height": height,
+            "frames": 5, "seed": seed, "index": index, "output_kind": "image"})
+            for index in range(n)]
+        results = await asyncio.gather(*(asyncio.shield(runtime.futures[job["id"]]) for job in jobs))
         items = []
-        for path in result["artifacts"]:
-            with Image.open(path) as image:
+        for result in results:
+            if result["status"] != "completed":
+                return web.json_response({"error": {"message": result.get("error"),
+                    "type": "generation_error"}}, status=500)
+            with Image.open(result["artifacts"][0]) as image:
                 buffer = io.BytesIO()
                 image.convert("RGB").save(buffer, format=output_format.upper())
                 items.append({"b64_json": base64.b64encode(buffer.getvalue()).decode()})
-        return web.json_response({"created": result["completed_at"], "data": items})
+        return web.json_response({"created": int(time.time()), "data": items})
 
     async def chat(request):
         body = await request.json()
-        if body.get("model") != LTX or body.get("stream"):
-            raise web.HTTPBadRequest(text="Video control requires model " + LTX + " and stream=false")
+        model = str(body.get("model", "")).strip()
+        if model == "bigmama-image":
+            model = H3_FAST
+        if model not in H3_MODELS or body.get("stream"):
+            raise web.HTTPBadRequest(text="Video control requires an H3 model and stream=false")
         options = body.get("video") or {}
         operation = options.get("operation", "create")
         if operation in ("status", "content"):
@@ -403,23 +422,24 @@ def create_app(runtime):
                 path = Path(job["artifacts"][0])
                 if path.stat().st_size > 40 * 1024**2:
                     raise web.HTTPRequestEntityTooLarge(max_size=40 * 1024**2, actual_size=path.stat().st_size)
-                return chat_response(job_summary(job), video={"b64_json": base64.b64encode(path.read_bytes()).decode(), "mime_type": "video/mp4"})
-            return chat_response(job_summary(job))
+                return chat_response(job_summary(job), model=job["model"],
+                    video={"b64_json": base64.b64encode(path.read_bytes()).decode(),
+                           "mime_type": "video/mp4"})
+            return chat_response(job_summary(job), model=job["model"])
         if operation != "create":
             raise web.HTTPBadRequest(text="Unknown video operation")
         messages = [m for m in body.get("messages", []) if m.get("role") == "user"]
         prompt = messages[-1].get("content") if messages else body.get("prompt")
-        width, height = dimensions(options.get("size"), "video")
+        width, height = h3_dimensions(options.get("size"), "768x512")
         fps = int(options.get("fps", 24))
         seconds = float(options.get("seconds", 4))
-        if fps != 24 or not 0 < seconds <= 8:
-            raise web.HTTPBadRequest(text="Supported: 24 fps, up to 8 seconds")
-        frames = int(options.get("frames", math.ceil(seconds * fps / 8) * 8 + 1))
-        if not 9 <= frames <= 193 or frames % 8 != 1:
-            raise web.HTTPBadRequest(text="frames must be 8n+1, between 9 and 193")
-        job = runtime.submit(LTX, {"prompt": prompt_text(prompt), "width": width, "height": height,
-            "frames": frames, "fps": fps, "seed": int(options.get("seed", secrets.randbits(63)))})
-        return chat_response(job_summary(job))
+        if fps != 24 or not 0 < seconds <= 15:
+            raise web.HTTPBadRequest(text="Supported: 24 fps, up to 15 seconds")
+        frames = h3_frames(seconds)
+        job = runtime.submit(model, {"prompt": prompt_text(prompt), "width": width,
+            "height": height, "frames": frames, "seed": int(options.get("seed", secrets.randbits(63))),
+            "output_kind": "video"})
+        return chat_response(job_summary(job), model=model)
 
     app.add_routes([web.get("/health", health), web.get("/v1/models", models),
                     web.get("/admin/status", status), web.post("/v1/images/generations", images),

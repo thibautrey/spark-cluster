@@ -1,50 +1,84 @@
-"""Small native ComfyUI workflows, with no third-party node dependencies."""
+"""Native ComfyUI workflows for the MiniMax-H3 family on a DGX Spark."""
 
-FLUX = "flux-2-klein-4b"
-LTX = "ltx-2.3-distilled-fp8"
-VIDEO_CHECKPOINT = "ltx-2.3-22b-distilled-fp8.safetensors"
+H3_FAST = "h3-fasth3"
+H3_BASE = "h3-base"
+H3_MODELS = {
+    H3_FAST: {
+        "file": "h3_fasth3_T1.safetensors",
+        "steps": 4,
+        "label": "MiniMax-H3 FastH3 rotated NVFP4 (4-step)",
+    },
+    H3_BASE: {
+        "file": "h3_base_T1.safetensors",
+        "steps": 8,
+        "label": "MiniMax-H3 base rotated NVFP4 (8-step)",
+    },
+}
+H3_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+H3_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
+H3_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 
 
 def node(kind, **inputs):
     return {"class_type": kind, "inputs": inputs}
 
 
-def image_graph(prompt, width, height, seed, prefix):
-    return {
-        "1": node("UNETLoader", unet_name="flux-2-klein-4b.safetensors", weight_dtype="default"),
-        "2": node("CLIPLoader", clip_name="qwen_3_4b.safetensors", type="flux2", device="default"),
-        "3": node("VAELoader", vae_name="flux2-vae.safetensors"),
-        "4": node("CLIPTextEncode", clip=["2", 0], text=prompt),
-        "5": node("ConditioningZeroOut", conditioning=["4", 0]),
-        "6": node("CFGGuider", model=["1", 0], positive=["4", 0], negative=["5", 0], cfg=1.0),
-        "7": node("RandomNoise", noise_seed=seed),
-        "8": node("KSamplerSelect", sampler_name="euler"),
-        "9": node("Flux2Scheduler", steps=4, width=width, height=height),
-        "10": node("EmptyFlux2LatentImage", width=width, height=height, batch_size=1),
-        "11": node("SamplerCustomAdvanced", noise=["7", 0], guider=["6", 0], sampler=["8", 0], sigmas=["9", 0], latent_image=["10", 0]),
-        "12": node("VAEDecode", samples=["11", 0], vae=["3", 0]),
-        "13": node("SaveImage", images=["12", 0], filename_prefix=prefix),
-    }
+def h3_frames(seconds):
+    """Snap a requested duration to H3's 17k+5 frame grid (5..362)."""
+    target = max(5, min(362, int(round(float(seconds) * 24))))
+    return 5 + 17 * max(0, (target - 5 + 16) // 17)
 
 
-def video_graph(prompt, width, height, frames, fps, seed, prefix):
-    return {
-        "1": node("CheckpointLoaderSimple", ckpt_name=VIDEO_CHECKPOINT),
-        "2": node("LTXAVTextEncoderLoader", text_encoder="gemma_3_12B_it_fp8_scaled.safetensors", ckpt_name=VIDEO_CHECKPOINT, device="default"),
-        "3": node("CLIPTextEncode", clip=["2", 0], text=prompt),
-        "4": node("CLIPTextEncode", clip=["2", 0], text="blurry, low quality, distorted, flickering"),
-        "5": node("LTXVConditioning", positive=["3", 0], negative=["4", 0], frame_rate=fps),
-        "6": node("EmptyLTXVLatentVideo", width=width, height=height, length=frames, batch_size=1),
-        "7": node("LTXVAudioVAELoader", ckpt_name=VIDEO_CHECKPOINT),
-        "8": node("LTXVEmptyLatentAudio", audio_vae=["7", 0], frames_number=frames, frame_rate=fps, batch_size=1),
-        "9": node("LTXVConcatAVLatent", video_latent=["6", 0], audio_latent=["8", 0]),
-        "10": node("CFGGuider", model=["1", 0], positive=["5", 0], negative=["5", 1], cfg=1.0),
-        "11": node("RandomNoise", noise_seed=seed),
-        "12": node("KSamplerSelect", sampler_name="euler"),
-        "13": node("ManualSigmas", sigmas="1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"),
-        "14": node("SamplerCustomAdvanced", noise=["11", 0], guider=["10", 0], sampler=["12", 0], sigmas=["13", 0], latent_image=["9", 0]),
-        "15": node("LTXVSeparateAVLatent", av_latent=["14", 0]),
-        "16": node("VAEDecodeTiled", samples=["15", 0], vae=["1", 2], tile_size=512, overlap=64, temporal_size=32, temporal_overlap=4),
-        "17": node("CreateVideo", images=["16", 0], fps=fps),
-        "18": node("SaveVideo", video=["17", 0], filename_prefix=prefix, format="mp4", **{"format.codec": "h264"}),
+def h3_graph(prompt, width, height, frames, seed, model=H3_FAST,
+             first_frame=None, last_frame=None, output_kind="video",
+             prefix="h3", steps=None):
+    """Build a local H3 graph using the rotated-NVFP4 single-file loader.
+
+    ``first_frame``/``last_frame`` are ComfyUI image references (for example
+    ``["load_image", 0]``). Reference-to-video and ControlNet are intentionally
+    left to the workflow templates/skill because they require uploaded assets.
+    """
+    if model not in H3_MODELS:
+        raise ValueError(f"Unsupported H3 model: {model}")
+    if width % 32 or height % 32 or not (256 <= width <= 1344 and 256 <= height <= 1344):
+        raise ValueError("H3 dimensions must be multiples of 32 between 256 and 1344")
+    if frames < 5 or frames > 362 or (frames - 5) % 17:
+        raise ValueError("H3 frames must be 17k+5 between 5 and 362")
+    if output_kind not in ("image", "video"):
+        raise ValueError("output_kind must be image or video")
+
+    steps = int(steps or H3_MODELS[model]["steps"])
+    graph = {
+        "te": node("CLIPLoader", clip_name=H3_TEXT_ENCODER, type="minimax", device="cpu"),
+        "vae_video": node("VAELoader", vae_name=H3_VIDEO_VAE),
+        "dit": node("H3RotNVFP4Loader", ckpt_name=H3_MODELS[model]["file"]),
+        "shift": node("MiniMaxH3SigmaShift", model=["dit", 0], shift_video=12.0, shift_audio=3.0),
+        "cond": node("MiniMaxH3ImageToVideo", clip=["te", 0], vae=["vae_video", 0],
+                     prompt=prompt, width=width, height=height, length=frames),
+        "noise": node("RandomNoise", noise_seed=int(seed)),
+        "sampler": node("KSamplerSelect", sampler_name="euler"),
+        "sigmas": node("BasicScheduler", model=["shift", 0], steps=steps,
+                       scheduler="simple", denoise=1.0),
+        "guider": node("BasicGuider", model=["shift", 0], conditioning=["cond", 0]),
+        "sample": node("SamplerCustomAdvanced", noise=["noise", 0], guider=["guider", 0],
+                       sampler=["sampler", 0], sigmas=["sigmas", 0],
+                       latent_image=["cond", 1]),
+        "decode_video": node("VAEDecode", samples=["sample", 0], vae=["vae_video", 0]),
     }
+    if first_frame is not None:
+        graph["cond"]["inputs"]["first_frame"] = first_frame
+    if last_frame is not None:
+        graph["cond"]["inputs"]["last_frame"] = last_frame
+
+    if output_kind == "image":
+        graph["first_frame"] = node("ImageFromBatch", image=["decode_video", 0],
+                                    batch_index=0, length=1)
+        graph["save"] = node("SaveImage", images=["first_frame", 0], filename_prefix=prefix)
+    else:
+        graph["vae_audio"] = node("VAELoader", vae_name=H3_AUDIO_VAE)
+        graph["decode_audio"] = node("VAEDecodeAudio", samples=["sample", 0], vae=["vae_audio", 0])
+        graph["video"] = node("CreateVideo", images=["decode_video", 0],
+                              audio=["decode_audio", 0], fps=24, bit_depth=8)
+        graph["save"] = node("SaveVideo", video=["video", 0], filename_prefix=prefix,
+                             format="mp4", codec="h264")
+    return graph
