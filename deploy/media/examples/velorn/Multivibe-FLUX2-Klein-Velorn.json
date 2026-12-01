@@ -1,0 +1,147 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MultiVibeImage",
+      "pos": [
+        80,
+        120
+      ],
+      "size": [
+        420,
+        340
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MultiVibeImage"
+      },
+      "widgets_values": [
+        "flux-2-klein-4b",
+        "A watercolor illustration of a red poppy on cream paper.",
+        1024,
+        1024,
+        42,
+        "fixed"
+      ],
+      "title": "VELORN_PROMPT VELORN_SEED VELORN_WIDTH VELORN_HEIGHT"
+    },
+    {
+      "id": 2,
+      "type": "SaveImage",
+      "pos": [
+        570,
+        120
+      ],
+      "size": [
+        380,
+        340
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 1
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "MultiVibe/FLUX"
+      ],
+      "title": "VELORN_OUTPUT_IMAGE"
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "pos": [
+        -380,
+        120
+      ],
+      "size": [
+        315,
+        314
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "title": "VELORN_INPUT_IMAGE",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": null,
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null,
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "velorn-input-placeholder.png",
+        "image"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [
+    {
+      "title": "Velorn endpoints \u2014 generation remains routed through MultiVibe",
+      "bounding": [
+        -400,
+        50,
+        1400,
+        500
+      ],
+      "color": "#3f789e",
+      "font_size": 24,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 1,
+      "offset": [
+        50,
+        50
+      ]
+    }
+  },
+  "version": 0.4
+}
